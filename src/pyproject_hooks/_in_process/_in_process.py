@@ -79,7 +79,11 @@ def _build_backend():
 
     if obj_path:
         for path_part in obj_path.split("."):
-            obj = getattr(obj, path_part)
+            try:
+                obj = getattr(obj, path_part)
+            except AttributeError:
+                msg = f"Cannot find {path_part!r} in {mod_path!r}"
+                raise BackendUnavailable(msg, traceback.format_exc())
     return obj
 
 

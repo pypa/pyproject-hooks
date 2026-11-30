@@ -44,6 +44,17 @@ def test_missing_backend_gives_exception():
         assert exc.value.backend_name == "buildsys"
 
 
+def test_missing_backend_object_gives_exception(monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", BUILDSYS_PKGS)
+    source_dir = pjoin(SAMPLES_DIR, "pkg1")
+    for backend in ("buildsys:no_such_hook", "buildsys:build_wheel.no_such_attr"):
+        hooks = BuildBackendHookCaller(source_dir, backend)
+        with pytest.raises(BackendUnavailable, match="Cannot find") as exc:
+            hooks.get_requires_for_build_wheel({})
+        assert exc.value.backend_name == backend
+        assert "AttributeError" in exc.value.traceback
+
+
 def test_get_requires_for_build_wheel():
     hooks = get_hooks("pkg1")
     with modified_env({"PYTHONPATH": BUILDSYS_PKGS}):
