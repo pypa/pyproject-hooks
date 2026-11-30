@@ -160,6 +160,8 @@ class BuildBackendHookCaller:
 
         self.source_dir = abspath(source_dir)
         self.build_backend = build_backend
+        if isinstance(backend_path, str):
+            backend_path = [backend_path]
         if backend_path:
             backend_path = [norm_and_check(self.source_dir, p) for p in backend_path]
         self.backend_path = backend_path
