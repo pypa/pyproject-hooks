@@ -238,14 +238,15 @@ def _get_wheel_metadata_from_wheel(whl_basename, metadata_directory, config_sett
     """
     from zipfile import ZipFile
 
-    with open(os.path.join(metadata_directory, WHEEL_BUILT_MARKER), "wb"):
-        pass  # Touch marker file
-
     whl_file = os.path.join(metadata_directory, whl_basename)
     with ZipFile(whl_file) as zipf:
         dist_info = _dist_info_files(zipf)
         zipf.extractall(path=metadata_directory, members=dist_info)
-    return dist_info[0].split("/")[0]
+    dist_info_dir = dist_info[0].split("/")[0]
+    write_json(
+        [dist_info_dir, whl_basename], pjoin(metadata_directory, WHEEL_BUILT_MARKER)
+    )
+    return dist_info_dir
 
 
 def _find_already_built_wheel(metadata_directory):
@@ -253,7 +254,8 @@ def _find_already_built_wheel(metadata_directory):
     if not metadata_directory:
         return None
     metadata_parent = os.path.dirname(metadata_directory)
-    if not os.path.isfile(pjoin(metadata_parent, WHEEL_BUILT_MARKER)):
+    marker = pjoin(metadata_parent, WHEEL_BUILT_MARKER)
+    if not os.path.isfile(marker):
         return None
 
     whl_files = glob(os.path.join(metadata_parent, "*.whl"))
@@ -267,8 +269,16 @@ def _find_already_built_wheel(metadata_directory):
         )
         return None
 
-    # Exactly one .whl file
-    return whl_files[0]
+    # Other projects may have prepared metadata in the same parent directory.
+    try:
+        cached = read_json(marker)
+    except ValueError:
+        # Older versions wrote an empty marker.
+        return None
+    wheel = whl_files[0]
+    if cached == [os.path.basename(metadata_directory), os.path.basename(wheel)]:
+        return wheel
+    return None
 
 
 def build_wheel(wheel_directory, config_settings, metadata_directory=None):

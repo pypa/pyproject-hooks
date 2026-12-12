@@ -49,6 +49,36 @@ def test_prepare_metadata_for_build_wheel():
         assert_isfile(pjoin(metadatadir, "pkg2-0.5.dist-info", "METADATA"))
 
 
+def test_reuse_wheel_for_matching_metadata(tmp_path):
+    hooks = get_hooks("pkg2")
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    with modified_env({"PYTHONPATH": BUILDSYS_PKGS}):
+        info = hooks.prepare_metadata_for_build_wheel(str(tmp_path))
+    # Reusing the wheel works even when the backend is no longer available.
+    with modified_env({"PYTHONPATH": ""}):
+        wheel = hooks.build_wheel(str(wheels), metadata_directory=str(tmp_path / info))
+    assert (wheels / wheel).is_file()
+
+
+@pytest.mark.parametrize("build", ["build_wheel", "build_editable"])
+def test_only_reuse_wheel_for_its_own_metadata(build, tmp_path):
+    metadata = tmp_path / "metadata"
+    wheels = tmp_path / "wheels"
+    metadata.mkdir()
+    wheels.mkdir()
+    native = get_hooks("pkg1")
+    fallback = get_hooks("pkg2")
+    with modified_env({"PYTHONPATH": BUILDSYS_PKGS}):
+        fallback.prepare_metadata_for_build_wheel(str(metadata))
+        getattr(native, f"prepare_metadata_for_{build}")(str(metadata), {})
+        wheel = getattr(native, build)(
+            str(wheels), metadata_directory=str(metadata / "pkg1-0.5.dist-info")
+        )
+    assert wheel == "pkg1-0.5-py2.py3-none-any.whl"
+    assert (wheels / wheel).is_file()
+
+
 def test_prepare_metadata_for_build_editable():
     hooks = get_hooks("pkg3")
     with TemporaryDirectory() as metadatadir:
