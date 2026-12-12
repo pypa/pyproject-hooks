@@ -178,7 +178,7 @@ def prepare_metadata_for_build_wheel(
         if not _allow_fallback:
             raise HookMissing()
     else:
-        return hook(metadata_directory, config_settings)
+        return _prepare_metadata(hook, metadata_directory, config_settings)
     # fallback to build_wheel outside the try block to avoid exception chaining
     # which can be confusing to users and is not relevant
     whl_basename = backend.build_wheel(metadata_directory, config_settings)
@@ -209,13 +209,27 @@ def prepare_metadata_for_build_editable(
         else:
             whl_basename = build_hook(metadata_directory, config_settings)
             return _get_wheel_metadata_from_wheel(
-                whl_basename, metadata_directory, config_settings
+                whl_basename, metadata_directory, config_settings, editable=True
             )
     else:
-        return hook(metadata_directory, config_settings)
+        return _prepare_metadata(hook, metadata_directory, config_settings)
 
 
 WHEEL_BUILT_MARKER = "PYPROJECT_HOOKS_ALREADY_BUILT_WHEEL"
+
+
+def _prepare_metadata(hook, metadata_directory, config_settings):
+    dist_info = hook(metadata_directory, config_settings)
+    # A native hook owns all files in its dist-info directory. Even with
+    # identical METADATA, it may have added entry points or other files.
+    marker = pjoin(metadata_directory, WHEEL_BUILT_MARKER)
+    cached = _read_wheel_marker(marker)
+    if cached and cached[0] == dist_info:
+        try:
+            os.remove(marker)
+        except FileNotFoundError:
+            pass
+    return dist_info
 
 
 def _dist_info_files(whl_zip):
@@ -230,7 +244,9 @@ def _dist_info_files(whl_zip):
     raise Exception("No .dist-info folder found in wheel")
 
 
-def _get_wheel_metadata_from_wheel(whl_basename, metadata_directory, config_settings):
+def _get_wheel_metadata_from_wheel(
+    whl_basename, metadata_directory, config_settings, *, editable=False
+):
     """Extract the metadata from a wheel.
 
     Fallback for when the build backend does not
@@ -244,18 +260,51 @@ def _get_wheel_metadata_from_wheel(whl_basename, metadata_directory, config_sett
         zipf.extractall(path=metadata_directory, members=dist_info)
     dist_info_dir = dist_info[0].split("/")[0]
     write_json(
-        [dist_info_dir, whl_basename], pjoin(metadata_directory, WHEEL_BUILT_MARKER)
+        _wheel_cache_key(dist_info_dir, whl_file, editable),
+        pjoin(metadata_directory, WHEEL_BUILT_MARKER),
     )
     return dist_info_dir
 
 
-def _find_already_built_wheel(metadata_directory):
+def _wheel_cache_key(dist_info, wheel, editable):
+    # A failed build can replace or truncate the wheel without updating the marker.
+    stat = os.stat(wheel)
+    return [
+        dist_info,
+        os.path.basename(wheel),
+        editable,
+        stat.st_size,
+        stat.st_mtime_ns,
+    ]
+
+
+def _read_wheel_marker(marker):
+    if not os.path.isfile(marker) or os.path.islink(marker):
+        return None
+    try:
+        cached = read_json(marker)
+    except (OSError, ValueError):
+        # An older version wrote an empty marker.
+        return None
+    if (
+        isinstance(cached, list)
+        and list(map(type, cached)) == [str, str, bool, int, int]
+        and cached[0].endswith(".dist-info")
+        and cached[1].endswith(".whl")
+    ):
+        return cached
+    return None
+
+
+def _find_already_built_wheel(metadata_directory, *, editable=False):
     """Check for a wheel already built during the get_wheel_metadata hook."""
+    from zipfile import BadZipFile, ZipFile
+
     if not metadata_directory:
         return None
     metadata_parent = os.path.dirname(metadata_directory)
-    marker = pjoin(metadata_parent, WHEEL_BUILT_MARKER)
-    if not os.path.isfile(marker):
+    cached = _read_wheel_marker(pjoin(metadata_parent, WHEEL_BUILT_MARKER))
+    if cached is None:
         return None
 
     whl_files = glob(os.path.join(metadata_parent, "*.whl"))
@@ -270,15 +319,21 @@ def _find_already_built_wheel(metadata_directory):
         return None
 
     # Other projects may have prepared metadata in the same parent directory.
-    try:
-        cached = read_json(marker)
-    except ValueError:
-        # Older versions wrote an empty marker.
-        return None
     wheel = whl_files[0]
-    if cached == [os.path.basename(metadata_directory), os.path.basename(wheel)]:
-        return wheel
-    return None
+    dist_info = os.path.basename(metadata_directory)
+    try:
+        if cached != _wheel_cache_key(dist_info, wheel, editable):
+            return None
+        # A failed hook can change METADATA without returning a directory.
+        with ZipFile(wheel) as archive:
+            original = archive.read(dist_info + "/METADATA")
+        with open(pjoin(metadata_directory, "METADATA"), "rb") as current:
+            if current.read() != original:
+                return None
+    except (FileNotFoundError, ValueError, BadZipFile, KeyError):
+        # A failed build can leave partial files.
+        return None
+    return wheel
 
 
 def build_wheel(wheel_directory, config_settings, metadata_directory=None):
@@ -311,7 +366,7 @@ def build_editable(wheel_directory, config_settings, metadata_directory=None):
     except AttributeError:
         raise HookMissing()
     else:
-        prebuilt_whl = _find_already_built_wheel(metadata_directory)
+        prebuilt_whl = _find_already_built_wheel(metadata_directory, editable=True)
         if prebuilt_whl:
             shutil.copy2(prebuilt_whl, wheel_directory)
             return os.path.basename(prebuilt_whl)

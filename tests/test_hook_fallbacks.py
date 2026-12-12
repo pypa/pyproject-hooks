@@ -1,5 +1,7 @@
 from os.path import abspath, dirname
 from os.path import join as pjoin
+from subprocess import CalledProcessError
+from zipfile import ZipFile
 
 import pytest
 from testpath import assert_isfile, modified_env
@@ -55,10 +57,16 @@ def test_reuse_wheel_for_matching_metadata(tmp_path):
     wheels.mkdir()
     with modified_env({"PYTHONPATH": BUILDSYS_PKGS}):
         info = hooks.prepare_metadata_for_build_wheel(str(tmp_path))
+        # Preparing another distribution must not discard this wheel.
+        get_hooks("pkg1").prepare_metadata_for_build_wheel(str(tmp_path), {})
     # Reusing the wheel works even when the backend is no longer available.
     with modified_env({"PYTHONPATH": ""}):
         wheel = hooks.build_wheel(str(wheels), metadata_directory=str(tmp_path / info))
-    assert (wheels / wheel).is_file()
+    with ZipFile(wheels / wheel) as archive:
+        assert (
+            archive.read("pkg2-0.5.dist-info/METADATA")
+            == (tmp_path / info / "METADATA").read_bytes()
+        )
 
 
 @pytest.mark.parametrize("build", ["build_wheel", "build_editable"])
@@ -76,7 +84,11 @@ def test_only_reuse_wheel_for_its_own_metadata(build, tmp_path):
             str(wheels), metadata_directory=str(metadata / "pkg1-0.5.dist-info")
         )
     assert wheel == "pkg1-0.5-py2.py3-none-any.whl"
-    assert (wheels / wheel).is_file()
+    with ZipFile(wheels / wheel) as archive:
+        assert (
+            archive.read("pkg1-0.5.dist-info/METADATA")
+            == (metadata / "pkg1-0.5.dist-info" / "METADATA").read_bytes()
+        )
 
 
 def test_prepare_metadata_for_build_editable():
@@ -129,3 +141,93 @@ def test_prepare_metadata_for_build_editable_no_fallback():
             e = exc_info.value
             assert "prepare_metadata_for_build_editable" == e.hook_name
             assert "prepare_metadata_for_build_editable" in str(e)
+
+
+@pytest.fixture
+def wheel_backend(tmp_path):
+    (tmp_path / "backend.py").write_text(
+        """from pathlib import Path
+from zipfile import ZipFile
+
+def build_wheel(wheel_directory, config_settings, metadata_directory=None):
+    path = Path(wheel_directory) / "demo-1-py3-none-any.whl"
+    if config_settings and config_settings.get("interrupt"):
+        path.write_bytes(b"partial")
+        raise RuntimeError("interrupted build")
+    with ZipFile(path, "w") as z:
+        z.writestr("demo-1.dist-info/METADATA", "Name: demo")
+        z.writestr("demo.py", "value = 1")
+    return path.name
+
+build_editable = build_wheel
+""",
+        encoding="utf-8",
+    )
+    return BuildBackendHookCaller(str(tmp_path), "backend", backend_path=["."])
+
+
+@pytest.mark.parametrize("build", ["build_wheel", "build_editable"])
+def test_failed_prepare_invalidates_previous_wheel(
+    wheel_backend, build, tmp_path, capfd
+):
+    prepare = getattr(wheel_backend, f"prepare_metadata_for_{build}")
+    info = prepare(str(tmp_path))
+    with pytest.raises(CalledProcessError):
+        prepare(str(tmp_path), {"interrupt": True})
+    assert "RuntimeError: interrupted build" in capfd.readouterr().err
+
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    name = getattr(wheel_backend, build)(
+        str(wheels), metadata_directory=str(tmp_path / info)
+    )
+    with ZipFile(wheels / name) as archive:
+        assert archive.read("demo.py") == b"value = 1"
+
+
+@pytest.mark.parametrize("kind", ["wheel", "editable"])
+@pytest.mark.parametrize("add_entry_points", [False, True])
+def test_native_metadata_replaces_fallback(
+    wheel_backend, tmp_path, kind, add_entry_points
+):
+    fallback = kind if add_entry_points else "wheel"
+    getattr(wheel_backend, f"prepare_metadata_for_build_{fallback}")(str(tmp_path))
+    files = {"METADATA": b"Name: demo"}
+    if add_entry_points:
+        # The mode, directory name and METADATA bytes are all unchanged.
+        files["entry_points.txt"] = b"[console_scripts]\napp=demo:main\n"
+    elif kind == "wheel":
+        files["METADATA"] += b"\nSummary: new"
+    payload = "demo.pth" if kind == "editable" else "demo.py"
+    (tmp_path / "native.py").write_text(
+        f"""from pathlib import Path
+from zipfile import ZipFile
+
+def prepare_metadata_for_build_{kind}(metadata_directory, config_settings):
+    info = Path(metadata_directory) / "demo-1.dist-info"
+    info.mkdir(exist_ok=True)
+    for name, data in {files!r}.items():
+        (info / name).write_bytes(data)
+    return info.name
+
+def build_{kind}(wheel_directory, config_settings, metadata_directory=None):
+    path = Path(wheel_directory) / "demo-1-py3-none-any.whl"
+    with ZipFile(path, "w") as z:
+        for file in Path(metadata_directory).iterdir():
+            z.write(file, "demo-1.dist-info/" + file.name)
+        z.writestr({payload!r}, "new")
+    return path.name
+""",
+        encoding="utf-8",
+    )
+    hooks = BuildBackendHookCaller(str(tmp_path), "native", backend_path=["."])
+    info = getattr(hooks, f"prepare_metadata_for_build_{kind}")(str(tmp_path))
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    name = getattr(hooks, f"build_{kind}")(
+        str(wheels), metadata_directory=str(tmp_path / info)
+    )
+    with ZipFile(wheels / name) as archive:
+        for filename, data in files.items():
+            assert archive.read(f"{info}/{filename}") == data
+        assert archive.read(payload) == b"new"
