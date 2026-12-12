@@ -156,7 +156,8 @@ def build_wheel(wheel_directory, config_settings, metadata_directory=None):
         raise RuntimeError("interrupted build")
     with ZipFile(path, "w") as z:
         z.writestr("demo-1.dist-info/METADATA", "Name: demo")
-        z.writestr("demo.py", "value = 1")
+        payload = "value = 1" if metadata_directory is None else "value = 2"
+        z.writestr("demo.py", payload)
     return path.name
 
 build_editable = build_wheel
@@ -164,6 +165,29 @@ build_editable = build_wheel
         encoding="utf-8",
     )
     return BuildBackendHookCaller(str(tmp_path), "backend", backend_path=["."])
+
+
+@pytest.mark.parametrize("damage", ["legacy", "invalid", "changed", "missing"])
+def test_stale_fallback_artifacts_trigger_rebuild(wheel_backend, tmp_path, damage):
+    info = wheel_backend.prepare_metadata_for_build_wheel(str(tmp_path))
+    marker = tmp_path / "PYPROJECT_HOOKS_ALREADY_BUILT_WHEEL"
+    metadata = tmp_path / info / "METADATA"
+    if damage == "legacy":
+        marker.write_bytes(b"")
+    elif damage == "invalid":
+        marker.write_bytes(b"{}")
+    elif damage == "changed":
+        metadata.write_bytes(b"Name: different")
+    else:
+        metadata.unlink()
+
+    wheels = tmp_path / "wheels"
+    wheels.mkdir()
+    name = wheel_backend.build_wheel(
+        str(wheels), metadata_directory=str(tmp_path / info)
+    )
+    with ZipFile(wheels / name) as archive:
+        assert archive.read("demo.py") == b"value = 2"
 
 
 @pytest.mark.parametrize("build", ["build_wheel", "build_editable"])
@@ -182,7 +206,7 @@ def test_failed_prepare_invalidates_previous_wheel(
         str(wheels), metadata_directory=str(tmp_path / info)
     )
     with ZipFile(wheels / name) as archive:
-        assert archive.read("demo.py") == b"value = 1"
+        assert archive.read("demo.py") == b"value = 2"
 
 
 @pytest.mark.parametrize("kind", ["wheel", "editable"])

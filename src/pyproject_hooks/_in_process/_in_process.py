@@ -19,6 +19,7 @@ import re
 import shutil
 import sys
 import traceback
+from contextlib import suppress
 from glob import glob
 from importlib import import_module
 from importlib.machinery import PathFinder
@@ -225,10 +226,8 @@ def _prepare_metadata(hook, metadata_directory, config_settings):
     marker = pjoin(metadata_directory, WHEEL_BUILT_MARKER)
     cached = _read_wheel_marker(marker)
     if cached and cached[0] == dist_info:
-        try:
+        with suppress(FileNotFoundError):
             os.remove(marker)
-        except FileNotFoundError:
-            pass
     return dist_info
 
 
