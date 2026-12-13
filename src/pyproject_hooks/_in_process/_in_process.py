@@ -20,7 +20,9 @@ import shutil
 import sys
 import traceback
 from glob import glob
+import importlib
 from importlib import import_module
+import importlib.machinery
 from importlib.machinery import PathFinder
 from os.path import join as pjoin
 import warnings
@@ -83,6 +85,22 @@ def _build_backend():
     return obj
 
 
+_NAMESPACE_LOADER = getattr(
+    importlib.machinery,
+    "NamespaceLoader",
+    getattr(
+        getattr(importlib, "_bootstrap_external", None),
+        "_NamespaceLoader",
+        None,
+    ),
+)
+_SPEC_FROM_LOADER = getattr(
+    getattr(importlib, "_bootstrap", None),
+    "spec_from_loader",
+    None,
+)
+
+
 class _BackendPathFinder:
     """Implements the MetaPathFinder interface to locate modules in ``backend-path``.
 
@@ -95,19 +113,117 @@ class _BackendPathFinder:
         self.backend_path = backend_path
         self.backend_module = backend_module
         self.backend_parent, _, _ = backend_module.partition(".")
+        self._probing = set()
+
+    @staticmethod
+    def _is_namespace_spec(spec):
+        return (
+            spec.origin is None
+            and spec.submodule_search_locations is not None
+            and (
+                spec.loader is None
+                or (
+                    _NAMESPACE_LOADER is not None
+                    and isinstance(spec.loader, _NAMESPACE_LOADER)
+                )
+            )
+        )
+
+    def _combined_path(self, parent_path):
+        seen = {os.path.normcase(os.path.abspath(p)) for p in self.backend_path}
+        return list(self.backend_path) + [
+            p
+            for p in parent_path
+            if isinstance(p, str) and os.path.normcase(os.path.abspath(p)) not in seen
+        ]
+
+    def _wrap_namespace_path(self, spec, include_sys_path):
+        locs = spec.submodule_search_locations
+        orig_path_finder = getattr(locs, "_path_finder", None)
+        if orig_path_finder is not None:
+            if include_sys_path:
+
+                def _path_finder(name, parent_path):
+                    return orig_path_finder(name, self._combined_path(parent_path))
+
+            else:
+
+                def _path_finder(name, _parent_path):
+                    return orig_path_finder(name, self.backend_path)
+
+            locs._path_finder = _path_finder
+        return spec
+
+    def _find_spec_after_self(self, fullname, path, target):
+        try:
+            start = sys.meta_path.index(self) + 1
+        except ValueError:
+            return None
+        self._probing.add(fullname)
+        try:
+            for finder in list(sys.meta_path[start:]):
+                if finder is PathFinder:
+                    spec = PathFinder.find_spec(
+                        fullname, path=self._combined_path(sys.path), target=target
+                    )
+                    if spec is not None and self._is_namespace_spec(spec):
+                        self._wrap_namespace_path(spec, include_sys_path=True)
+                    return spec
+
+                find_spec = getattr(finder, "find_spec", None)
+                if find_spec is not None:
+                    other_spec = find_spec(fullname, path, target)
+                elif sys.version_info < (3, 12) and _SPEC_FROM_LOADER is not None:
+                    find_module = getattr(finder, "find_module", None)
+                    if find_module is None:
+                        continue
+                    loader = find_module(fullname, path)
+                    if loader is None:
+                        continue
+                    other_spec = _SPEC_FROM_LOADER(fullname, loader)
+                else:
+                    continue
+
+                if other_spec is not None:
+                    return other_spec
+        finally:
+            self._probing.discard(fullname)
+        return None
 
     def find_spec(self, fullname, _path, _target=None):
-        if "." in fullname:
+        if "." in fullname or fullname in self._probing:
             # Rely on importlib to find nested modules based on parent's path
             return None
 
         # Ignore other items in _path or sys.path and use backend_path instead:
         spec = PathFinder.find_spec(fullname, path=self.backend_path)
-        if spec is None and fullname == self.backend_parent:
-            # According to the spec, the backend MUST be loaded from backend-path.
-            # Therefore, we can halt the import machinery and raise a clean error.
-            msg = f"Cannot find module {self.backend_module!r} in {self.backend_path!r}"
-            raise BackendUnavailable(msg)
+        if spec is None:
+            if fullname == self.backend_parent:
+                # According to the spec, the backend MUST be loaded from backend-path.
+                # Therefore, we can halt the import machinery and raise a clean error.
+                msg = (
+                    f"Cannot find module {self.backend_module!r} "
+                    f"in {self.backend_path!r}"
+                )
+                raise BackendUnavailable(msg)
+            return None
+
+        if fullname == self.backend_parent:
+            if self._is_namespace_spec(spec):
+                self._wrap_namespace_path(spec, include_sys_path=False)
+            return spec
+
+        if self._is_namespace_spec(spec):
+            # A plain directory in backend-path (such as `packaging/` or `build/`)
+            # produces a PEP 420 namespace spec when backend-path is searched in
+            # isolation. Defer to subsequent meta_path finders using PEP 420
+            # precedence: builtins, frozen modules, earlier custom finders, and
+            # regular packages on sys.path take precedence, while PathFinder
+            # merges backend-path and sys.path namespace portions together.
+            other_spec = self._find_spec_after_self(fullname, _path, _target)
+            if other_spec is not None:
+                return other_spec
+            self._wrap_namespace_path(spec, include_sys_path=False)
 
         return spec
 
