@@ -44,6 +44,20 @@ def test_missing_backend_gives_exception():
         assert exc.value.backend_name == "buildsys"
 
 
+def test_backend_import_error_includes_traceback(tmp_path):
+    message = "Missing dependency during backend import"
+    (tmp_path / "broken_backend.py").write_text(
+        f"raise ImportError({message!r})\n", encoding="utf-8"
+    )
+    hooks = BuildBackendHookCaller(str(tmp_path), "broken_backend", backend_path=["."])
+
+    with pytest.raises(BackendUnavailable) as exc:
+        hooks.get_requires_for_build_wheel()
+
+    assert message in exc.value.traceback
+    assert exc.value.traceback in str(exc.value)
+
+
 def test_get_requires_for_build_wheel():
     hooks = get_hooks("pkg1")
     with modified_env({"PYTHONPATH": BUILDSYS_PKGS}):
