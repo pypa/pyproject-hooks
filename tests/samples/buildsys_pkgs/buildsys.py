@@ -5,7 +5,9 @@ Don't use this for any real code.
 
 import shutil
 import tarfile
+from functools import partial
 from glob import glob
+from os import getcwd
 from os.path import join as pjoin
 from zipfile import ZipFile
 
@@ -19,8 +21,9 @@ def get_requires_for_build_editable(config_settings):
 
 
 def prepare_metadata_for_build_wheel(metadata_directory, config_settings):
-    for distinfo in glob("*.dist-info"):
-        shutil.copytree(distinfo, pjoin(metadata_directory, distinfo))
+    (distinfo,) = glob("*.dist-info")
+    shutil.copytree(distinfo, pjoin(metadata_directory, distinfo))
+    return distinfo
 
 
 prepare_metadata_for_build_editable = prepare_metadata_for_build_wheel
@@ -34,17 +37,22 @@ def prepare_build_wheel_files(build_directory, config_settings):
         shutil.copytree(distinfo, pjoin(build_directory, distinfo))
 
 
-def build_wheel(wheel_directory, config_settings, metadata_directory=None):
+def build_wheel(
+    wheel_directory, config_settings, metadata_directory=None, *, editable=False
+):
     whl_file = "pkg1-0.5-py2.py3-none-any.whl"
     with ZipFile(pjoin(wheel_directory, whl_file), "w") as zf:
-        for pyfile in glob("*.py"):
-            zf.write(pyfile)
+        if editable:
+            zf.writestr("pkg1.pth", getcwd() + "\n")
+        else:
+            for pyfile in glob("*.py"):
+                zf.write(pyfile)
         for metadata in glob("*.dist-info/*"):
             zf.write(metadata)
     return whl_file
 
 
-build_editable = build_wheel
+build_editable = partial(build_wheel, editable=True)
 
 
 def get_requires_for_build_sdist(config_settings):
