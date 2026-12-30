@@ -266,10 +266,16 @@ class BuildBackendHookCaller:
 
         .. admonition:: Interaction with fallback
 
-            If the ``build_wheel`` hook was called in the fallback for
-            :meth:`prepare_metadata_for_build_wheel`, the build backend would
-            not be invoked. Instead, the previously built wheel will be copied
-            to ``wheel_directory`` and the name of that file will be returned.
+            Pass the path to the ``.dist-info`` directory returned by
+            :meth:`prepare_metadata_for_build_wheel`. If the fallback built
+            a matching wheel, it is copied to ``wheel_directory``. Otherwise
+            the backend is called to build a wheel.
+
+            Each metadata parent directory tracks one fallback build. Starting
+            another fallback clears the previous record, even if the new build
+            fails. A native prepare hook supersedes a fallback for the same
+            ``.dist-info`` directory. Missing, stale or ambiguous wheels are
+            rebuilt. Use separate directories to retain independent builds.
         """
         if metadata_directory is not None:
             metadata_directory = abspath(metadata_directory)
@@ -348,11 +354,9 @@ class BuildBackendHookCaller:
 
         .. admonition:: Interaction with fallback
 
-            If the ``build_editable`` hook was called in the fallback for
-            :meth:`prepare_metadata_for_build_editable`, the build backend
-            would not be invoked. Instead, the previously built wheel will be
-            copied to ``wheel_directory`` and the name of that file will be
-            returned.
+            Only a matching editable wheel built by the fallback for
+            :meth:`prepare_metadata_for_build_editable` can be reused.
+            The same cache and rebuild rules as :meth:`build_wheel` apply.
         """
         if metadata_directory is not None:
             metadata_directory = abspath(metadata_directory)

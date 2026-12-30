@@ -1,5 +1,6 @@
 from os.path import abspath, dirname
 from os.path import join as pjoin
+from pathlib import Path
 from subprocess import CalledProcessError
 from zipfile import ZipFile
 
@@ -79,16 +80,24 @@ def test_only_reuse_wheel_for_its_own_metadata(build, tmp_path):
     fallback = get_hooks("pkg2")
     with modified_env({"PYTHONPATH": BUILDSYS_PKGS}):
         fallback.prepare_metadata_for_build_wheel(str(metadata))
-        getattr(native, f"prepare_metadata_for_{build}")(str(metadata), {})
+        info = getattr(native, f"prepare_metadata_for_{build}")(str(metadata), {})
         wheel = getattr(native, build)(
-            str(wheels), metadata_directory=str(metadata / "pkg1-0.5.dist-info")
+            str(wheels), metadata_directory=str(metadata / info)
         )
+    assert info == "pkg1-0.5.dist-info"
     assert wheel == "pkg1-0.5-py2.py3-none-any.whl"
     with ZipFile(wheels / wheel) as archive:
         assert (
-            archive.read("pkg1-0.5.dist-info/METADATA")
-            == (metadata / "pkg1-0.5.dist-info" / "METADATA").read_bytes()
+            archive.read(f"{info}/METADATA")
+            == (metadata / info / "METADATA").read_bytes()
         )
+        source = Path(SAMPLES_DIR, "pkg1").resolve()
+        if build == "build_editable":
+            assert archive.read("pkg1.pth") == f"{source}\n".encode()
+            assert "pkg1.py" not in archive.namelist()
+        else:
+            assert archive.read("pkg1.py") == (source / "pkg1.py").read_bytes()
+            assert "pkg1.pth" not in archive.namelist()
 
 
 def test_prepare_metadata_for_build_editable():
@@ -146,18 +155,23 @@ def test_prepare_metadata_for_build_editable_no_fallback():
 @pytest.fixture
 def wheel_backend(tmp_path):
     (tmp_path / "backend.py").write_text(
-        """from pathlib import Path
+        """import os
+from pathlib import Path
 from zipfile import ZipFile
 
 def build_wheel(wheel_directory, config_settings, metadata_directory=None):
     path = Path(wheel_directory) / "demo-1-py3-none-any.whl"
-    if config_settings and config_settings.get("interrupt"):
+    failure = (config_settings or {}).get("interrupt")
+    if failure == "partial":
         path.write_bytes(b"partial")
         raise RuntimeError("interrupted build")
     with ZipFile(path, "w") as z:
         z.writestr("demo-1.dist-info/METADATA", "Name: demo")
         payload = "value = 1" if metadata_directory is None else "value = 2"
-        z.writestr("demo.py", payload)
+        z.writestr("demo.py", "value = 0" if failure else payload)
+    os.utime(path, (1700000000, 1700000000))
+    if failure:
+        raise RuntimeError("interrupted build")
     return path.name
 
 build_editable = build_wheel
@@ -191,14 +205,27 @@ def test_stale_fallback_artifacts_trigger_rebuild(wheel_backend, tmp_path, damag
 
 
 @pytest.mark.parametrize("build", ["build_wheel", "build_editable"])
+@pytest.mark.parametrize("failure", ["partial", "after_close"])
 def test_failed_prepare_invalidates_previous_wheel(
-    wheel_backend, build, tmp_path, capfd
+    wheel_backend, build, failure, tmp_path, capfd
 ):
     prepare = getattr(wheel_backend, f"prepare_metadata_for_{build}")
     info = prepare(str(tmp_path))
+    cached = tmp_path / "demo-1-py3-none-any.whl"
+    before = cached.stat()
     with pytest.raises(CalledProcessError):
-        prepare(str(tmp_path), {"interrupt": True})
+        prepare(str(tmp_path), {"interrupt": failure})
     assert "RuntimeError: interrupted build" in capfd.readouterr().err
+    if failure == "after_close":
+        # The failed wheel has different code but the same metadata and file stats.
+        assert cached.stat().st_size == before.st_size
+        assert cached.stat().st_mtime_ns == before.st_mtime_ns
+        with ZipFile(cached) as archive:
+            assert archive.read("demo.py") == b"value = 0"
+            assert (
+                archive.read(f"{info}/METADATA")
+                == (tmp_path / info / "METADATA").read_bytes()
+            )
 
     wheels = tmp_path / "wheels"
     wheels.mkdir()

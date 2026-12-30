@@ -182,10 +182,7 @@ def prepare_metadata_for_build_wheel(
         return _prepare_metadata(hook, metadata_directory, config_settings)
     # fallback to build_wheel outside the try block to avoid exception chaining
     # which can be confusing to users and is not relevant
-    whl_basename = backend.build_wheel(metadata_directory, config_settings)
-    return _get_wheel_metadata_from_wheel(
-        whl_basename, metadata_directory, config_settings
-    )
+    return _prepare_fallback(backend.build_wheel, metadata_directory, config_settings)
 
 
 def prepare_metadata_for_build_editable(
@@ -207,13 +204,11 @@ def prepare_metadata_for_build_editable(
             build_hook = backend.build_editable
         except AttributeError:
             raise HookMissing(hook_name="build_editable")
-        else:
-            whl_basename = build_hook(metadata_directory, config_settings)
-            return _get_wheel_metadata_from_wheel(
-                whl_basename, metadata_directory, config_settings, editable=True
-            )
     else:
         return _prepare_metadata(hook, metadata_directory, config_settings)
+    return _prepare_fallback(
+        build_hook, metadata_directory, config_settings, editable=True
+    )
 
 
 WHEEL_BUILT_MARKER = "PYPROJECT_HOOKS_ALREADY_BUILT_WHEEL"
@@ -243,30 +238,28 @@ def _dist_info_files(whl_zip):
     raise Exception("No .dist-info folder found in wheel")
 
 
-def _get_wheel_metadata_from_wheel(
-    whl_basename, metadata_directory, config_settings, *, editable=False
+def _prepare_fallback(
+    build_hook, metadata_directory, config_settings, *, editable=False
 ):
-    """Extract the metadata from a wheel.
-
-    Fallback for when the build backend does not
-    define the 'get_wheel_metadata' hook.
-    """
+    """Build a wheel and extract its metadata when the prepare hook is absent."""
     from zipfile import ZipFile
 
-    whl_file = os.path.join(metadata_directory, whl_basename)
+    # A failed build can overwrite the previous wheel without changing its
+    # size, timestamp or METADATA. Only a successful extraction permits reuse.
+    marker = pjoin(metadata_directory, WHEEL_BUILT_MARKER)
+    with suppress(FileNotFoundError):
+        os.remove(marker)
+    whl_basename = build_hook(metadata_directory, config_settings)
+    whl_file = pjoin(metadata_directory, whl_basename)
     with ZipFile(whl_file) as zipf:
         dist_info = _dist_info_files(zipf)
         zipf.extractall(path=metadata_directory, members=dist_info)
     dist_info_dir = dist_info[0].split("/")[0]
-    write_json(
-        _wheel_cache_key(dist_info_dir, whl_file, editable),
-        pjoin(metadata_directory, WHEEL_BUILT_MARKER),
-    )
+    write_json(_wheel_cache_key(dist_info_dir, whl_file, editable), marker)
     return dist_info_dir
 
 
 def _wheel_cache_key(dist_info, wheel, editable):
-    # A failed build can replace or truncate the wheel without updating the marker.
     stat = os.stat(wheel)
     return [
         dist_info,
@@ -296,7 +289,7 @@ def _read_wheel_marker(marker):
 
 
 def _find_already_built_wheel(metadata_directory, *, editable=False):
-    """Check for a wheel already built during the get_wheel_metadata hook."""
+    """Find a fallback wheel matching this preparation and build kind."""
     from zipfile import BadZipFile, ZipFile
 
     if not metadata_directory:
