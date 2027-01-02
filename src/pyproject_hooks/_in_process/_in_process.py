@@ -70,6 +70,12 @@ def _build_backend():
     if extra_pathitems:
         # Ensure in-tree backend directories have the highest priority when importing.
         sys.meta_path.insert(0, _BackendPathFinder(extra_pathitems, mod_path))
+        # A backend may have the same name as a module imported above (for
+        # example, the in-tree backend ``json``). Cached modules bypass finders.
+        if mod_path in sys.modules and PathFinder.find_spec(
+            mod_path, path=extra_pathitems
+        ) is not None:
+            del sys.modules[mod_path]
 
     try:
         obj = import_module(mod_path)
