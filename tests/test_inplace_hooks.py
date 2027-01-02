@@ -70,6 +70,19 @@ def test_intree_backend_path_containing_path_separator(tmp_path):
     assert hooks.get_requires_for_build_sdist({}) == ["intree_backend_called"]
 
 
+def test_intree_backend_not_shadowed_by_cached_module(tmp_path):
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "json.py").write_text(
+        "def get_requires_for_build_sdist(config_settings=None):\n"
+        "    return ['from-in-tree-backend']\n",
+        encoding="utf-8",
+    )
+
+    hooks = BuildBackendHookCaller(tmp_path, "json", ["backend"])
+    assert hooks.get_requires_for_build_sdist({}) == ["from-in-tree-backend"]
+
+
 @pytest.mark.parametrize("backend", ("buildsys", "nested.buildsys"))
 def test_intree_backend_not_in_path(backend):
     hooks = get_hooks("pkg_intree", backend=backend)
